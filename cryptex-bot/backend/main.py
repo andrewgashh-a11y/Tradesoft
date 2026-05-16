@@ -123,12 +123,12 @@ async def dashboard(db: AsyncSession = Depends(get_db)):
     )
     closed = all_closed.scalars().all()
     total = len(closed)
-    wins = sum(1 for t in closed if t.pnl_usdt > 0)
+    wins = sum(1 for t in closed if (t.pnl_usdt or 0) > 0)
     win_rate = wins / total * 100 if total else 0
 
     # Profit Factor
-    gains = sum(t.pnl_usdt for t in closed if t.pnl_usdt > 0)
-    losses = abs(sum(t.pnl_usdt for t in closed if t.pnl_usdt < 0))
+    gains = sum(t.pnl_usdt or 0 for t in closed if (t.pnl_usdt or 0) > 0)
+    losses = abs(sum(t.pnl_usdt or 0 for t in closed if (t.pnl_usdt or 0) < 0))
     pf = round(gains / losses, 2) if losses > 0 else 0
 
     # Дневной PnL
