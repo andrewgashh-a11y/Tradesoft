@@ -1,0 +1,10 @@
+node_modules/
+__pycache__/
+*.pyc
+*.pyo
+.env
+cryptex.db
+*.db
+dist/
+.vite/
+.DS_Store
