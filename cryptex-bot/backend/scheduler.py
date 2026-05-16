@@ -9,6 +9,10 @@ import notifier
 
 logger = logging.getLogger(__name__)
 
+# Трекинг уже отправленных уведомлений: title → timestamp
+_notified_news: dict = {}
+_notified_whales: set = set()
+
 scheduler = AsyncIOScheduler(timezone="UTC")
 
 
@@ -71,11 +75,19 @@ async def task_scan_15m():
 
     await process_new_news()
 
-    # Уведомления о важных новостях
-    news = get_recent_news(5)
+    # Уведомления о важных новостях (без повторов)
+    news = get_recent_news(10)
     for n in news:
-        if n.get("impact_score", 0) >= 8:
+        title = n.get("title", "")
+        if n.get("impact_score", 0) >= 8 and title not in _notified_news:
+            _notified_news[title] = datetime.utcnow()
             await notifier.send_news_alert(n)
+
+    # Чистим старые записи (> 24 часов)
+    cutoff = datetime.utcnow().timestamp() - 86400
+    for title in list(_notified_news.keys()):
+        if _notified_news[title].timestamp() < cutoff:
+            del _notified_news[title]
 
 
 async def task_scan_1h():
@@ -84,10 +96,14 @@ async def task_scan_1h():
 
     events = await update_whale_cache()
 
-    # Уведомления о крупных китах
+    # Уведомления о крупных китах (без повторов)
     for event in events:
         if event.get("impact_score", 0) > 7:
-            await notifier.send_whale_alert(event)
+            # Ключ: символ + timestamp — каждое событие один раз
+            event_key = f"{event.get('symbol')}_{event.get('timestamp')}"
+            if event_key not in _notified_whales:
+                _notified_whales.add(event_key)
+                await notifier.send_whale_alert(event)
 
 
 async def task_scan_4h():
@@ -177,12 +193,13 @@ async def task_weekly_report():
         )
         trades = result.scalars().all()
         total = len(trades)
-        wins = sum(1 for t in trades if t.pnl_usdt > 0)
-        pnl = sum(t.pnl_usdt for t in trades)
+        wins = sum(1 for t in trades if (t.pnl_usdt or 0) > 0)
+        pnl = sum(t.pnl_usdt or 0 for t in trades)
+        win_rate = wins / total * 100 if total > 0 else 0.0
 
         text = (
             f"📊 НЕДЕЛЬНЫЙ ОТЧЁТ | {settings.TRADING_MODE.upper()}\n"
-            f"Сделок: {total} | WR: {wins/total*100:.1f}% | PnL: ${pnl:+.2f}"
+            f"Сделок: {total} | WR: {win_rate:.1f}% | PnL: ${pnl:+.2f}"
         )
         await notifier.send_message(text)
     except Exception as e:

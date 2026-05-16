@@ -223,7 +223,7 @@ async def analytics(db: AsyncSession = Depends(get_db)):
         .where(Trade.status == "closed", Trade.mode == settings.TRADING_MODE)
         .group_by(Trade.symbol)
     )
-    pairs_stats = [{"symbol": r[0], "pnl": round(r[1], 2), "count": r[2]} for r in pairs_result]
+    pairs_stats = [{"symbol": r[0], "pnl": round(r[1] or 0, 2), "count": r[2]} for r in pairs_result]
 
     # Тепловая карта по часам
     hourly_result = await db.execute(
@@ -246,11 +246,16 @@ async def analytics(db: AsyncSession = Depends(get_db)):
     )
     all_trades = all_trades_result.scalars().all()
     total = len(all_trades)
-    wins = sum(1 for t in all_trades if t.pnl_usdt > 0)
-    gains = sum(t.pnl_usdt for t in all_trades if t.pnl_usdt > 0)
-    losses = abs(sum(t.pnl_usdt for t in all_trades if t.pnl_usdt < 0))
-    rr_list = [abs(t.take_profit - t.entry_price) / abs(t.entry_price - t.stop_loss)
-               for t in all_trades if t.stop_loss != t.entry_price]
+    wins = sum(1 for t in all_trades if (t.pnl_usdt or 0) > 0)
+    gains = sum(t.pnl_usdt or 0 for t in all_trades if (t.pnl_usdt or 0) > 0)
+    losses = abs(sum(t.pnl_usdt or 0 for t in all_trades if (t.pnl_usdt or 0) < 0))
+    rr_list = [
+        abs(t.take_profit - t.entry_price) / abs(t.entry_price - t.stop_loss)
+        for t in all_trades
+        if (t.take_profit and t.entry_price and t.stop_loss
+            and t.entry_price != t.stop_loss
+            and abs(t.entry_price - t.stop_loss) > 0)
+    ]
 
     return {
         "win_rate": round(wins / total * 100, 2) if total else 0,

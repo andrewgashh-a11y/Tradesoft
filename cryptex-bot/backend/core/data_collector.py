@@ -258,8 +258,8 @@ async def fetch_orderbook(session: aiohttp.ClientSession, symbol: str) -> dict:
 async def fetch_fear_greed() -> dict:
     """Fear & Greed Index от alternative.me"""
     global _fear_greed_cache
-    # Кэш на 1 час
-    if _fear_greed_cache and (datetime.utcnow() - _fear_greed_cache.get("updated", datetime.min)).seconds < 3600:
+    # Кэш на 1 час (total_seconds корректно работает для любого интервала)
+    if _fear_greed_cache and (datetime.utcnow() - _fear_greed_cache.get("updated", datetime.min)).total_seconds() < 3600:
         return _fear_greed_cache
 
     try:
@@ -319,22 +319,34 @@ async def collect_market_data() -> dict:
 
 
 async def _collect_symbol_data(session: aiohttp.ClientSession, symbol: str) -> dict:
-    """Сбор данных по одному символу"""
-    ticker_task = fetch_ticker(session, symbol)
-    orderbook_task = fetch_orderbook(session, symbol)
+    """Сбор данных по одному символу — все запросы параллельно"""
+    # Все OHLCV таймфреймы + тикер + стакан запускаем одновременно
+    ohlcv_coros = [fetch_ohlcv(session, symbol, tf) for tf in settings.TIMEFRAMES]
 
-    # OHLCV по всем таймфреймам
-    ohlcv_tasks = {tf: fetch_ohlcv(session, symbol, tf) for tf in settings.TIMEFRAMES}
+    results = await asyncio.gather(
+        fetch_ticker(session, symbol),
+        fetch_orderbook(session, symbol),
+        *ohlcv_coros,
+        return_exceptions=True,
+    )
 
-    ticker, orderbook = await asyncio.gather(ticker_task, orderbook_task)
+    ticker = results[0] if not isinstance(results[0], Exception) else {}
+    orderbook = results[1] if not isinstance(results[1], Exception) else {"bids": [], "asks": []}
+
+    # Собираем OHLCV по таймфреймам (результаты 2..N)
     ohlcv_results = {}
-    for tf, task in ohlcv_tasks.items():
-        ohlcv_results[tf] = await task
+    for i, tf in enumerate(settings.TIMEFRAMES):
+        candles = results[2 + i]
+        if isinstance(candles, Exception):
+            logger.warning(f"OHLCV {symbol} {tf} ошибка: {candles}")
+            ohlcv_results[tf] = []
+        else:
+            ohlcv_results[tf] = candles
 
-    # Индикаторы по каждому таймфрейму
+    # Индикаторы по каждому таймфрейму (CPU, не IO — без gather)
     indicators = {}
     for tf, candles in ohlcv_results.items():
-        if candles:
+        if len(candles) >= 2:
             indicators[tf] = _calculate_indicators(candles)
 
     return {

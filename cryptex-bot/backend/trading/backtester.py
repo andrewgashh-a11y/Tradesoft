@@ -1,4 +1,4 @@
-"""Бэктестер — прогон стратегий на исторических данных"""
+"""Бэктестер — прогон стратегий на исторических данных без look-ahead bias"""
 import aiohttp
 import asyncio
 import logging
@@ -7,234 +7,362 @@ from typing import Optional
 from config import settings
 from core.data_collector import _calculate_indicators
 from core.strategy_engine import scan_all
-from trading.risk_manager import check_all_rules
+from trading.risk_manager import check_all_rules, calc_sl_by_atr
 
 logger = logging.getLogger(__name__)
 
-# Хранилище задач бэктеста
+# Хранилище задач
 _backtest_tasks: dict = {}
+
+# Начальный баланс для бэктеста
+BACKTEST_START_BALANCE = 1000.0
 
 
 async def fetch_historical_ohlcv(symbol: str, interval: str, days: int) -> list:
-    """Загрузка исторических свечей с Bybit"""
-    limit = min(days * 24 * 60 // int(interval) if interval.isdigit() else days, 1000)
+    """
+    Загрузка исторических свечей с Bybit постранично.
+    Возвращает отсортированный список свечей за указанный период.
+    """
     url = "https://api.bybit.com/v5/market/kline"
-    all_candles = []
-    end_time = None
+    all_candles: list = []
+    # Для дневного таймфрейма 1 бар = 1 день
+    cutoff_ms = int((datetime.utcnow() - timedelta(days=days)).timestamp() * 1000)
+
+    # Начинаем с текущего момента, идём назад
+    end_ms: Optional[int] = None
 
     async with aiohttp.ClientSession() as session:
-        for _ in range(10):  # Максимум 10 страниц
+        for page in range(20):   # Максимум 20 страниц = 20 000 баров
             params = {
                 "category": "linear",
                 "symbol": symbol,
                 "interval": interval,
                 "limit": 1000,
             }
-            if end_time:
-                params["end"] = end_time
+            if end_ms is not None:
+                params["end"] = str(end_ms)
 
             try:
-                async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                     data = await resp.json()
                     if data.get("retCode") != 0:
-                        break
-                    candles = data["result"]["list"]
-                    if not candles:
+                        logger.warning(f"Bybit ошибка {symbol} {interval}: {data.get('retMsg')}")
                         break
 
-                    for row in candles:
+                    raw = data["result"]["list"]
+                    if not raw:
+                        break
+
+                    for row in raw:
+                        ts = int(row[0])
+                        if ts < cutoff_ms:
+                            continue
                         all_candles.append({
-                            "timestamp": int(row[0]),
+                            "timestamp": ts,
                             "open": float(row[1]),
                             "high": float(row[2]),
                             "low": float(row[3]),
                             "close": float(row[4]),
                             "volume": float(row[5]),
                         })
-                    end_time = candles[-1][0]
 
-                    # Проверяем достигли ли нужной глубины
-                    oldest = datetime.utcfromtimestamp(int(candles[-1][0]) / 1000)
-                    if datetime.utcnow() - oldest >= timedelta(days=days):
-                        break
+                    # Oldest timestamp этой страницы
+                    oldest_ts = int(raw[-1][0])
+                    if oldest_ts <= cutoff_ms:
+                        break   # Достигли нужной глубины
+
+                    # Следующая страница — конец = oldest - 1ms
+                    end_ms = oldest_ts - 1
+
             except Exception as e:
-                logger.error(f"Ошибка загрузки истории {symbol}: {e}")
+                logger.error(f"Ошибка загрузки истории {symbol} {interval}: {e}")
                 break
 
-    # Сортируем по времени
-    all_candles.sort(key=lambda x: x["timestamp"])
+    # Дедупликация и сортировка по времени (от старых к новым)
+    seen = set()
+    unique = []
+    for c in all_candles:
+        if c["timestamp"] not in seen:
+            seen.add(c["timestamp"])
+            unique.append(c)
 
-    # Фильтруем по нужному периоду
-    cutoff = int((datetime.utcnow() - timedelta(days=days)).timestamp() * 1000)
-    return [c for c in all_candles if c["timestamp"] >= cutoff]
+    unique.sort(key=lambda x: x["timestamp"])
+    return unique
 
 
-def _simulate_trade(entry_price: float, stop_loss: float, take_profit: float,
-                    direction: str, candles: list, start_idx: int) -> dict:
-    """Побарная симуляция сделки без look-ahead bias"""
+def _simulate_trade(
+    entry_price: float,
+    stop_loss: float,
+    take_profit: float,
+    direction: str,
+    candles: list,
+    start_idx: int,
+) -> dict:
+    """
+    Побарная симуляция одной сделки без look-ahead bias.
+    Проверяет SL и TP в порядке: сначала SL (консервативно).
+    """
+    if start_idx >= len(candles):
+        return {
+            "result": "no_data",
+            "exit_price": entry_price,
+            "pnl_pct": 0,
+            "close_idx": start_idx,
+        }
+
     for i in range(start_idx, len(candles)):
         candle = candles[i]
+        low, high = candle["low"], candle["high"]
 
         if direction == "long":
-            # Проверка SL
-            if candle["low"] <= stop_loss:
+            # Сначала проверяем SL (pessimistic — в реальности порядок неизвестен)
+            if low <= stop_loss:
                 pnl_pct = (stop_loss - entry_price) / entry_price * 100
-                return {"result": "stop_loss", "exit_price": stop_loss,
-                        "pnl_pct": pnl_pct, "close_idx": i}
-            # Проверка TP
-            if candle["high"] >= take_profit:
+                return {"result": "stop_loss", "exit_price": stop_loss, "pnl_pct": pnl_pct, "close_idx": i}
+            if high >= take_profit:
                 pnl_pct = (take_profit - entry_price) / entry_price * 100
-                return {"result": "take_profit", "exit_price": take_profit,
-                        "pnl_pct": pnl_pct, "close_idx": i}
+                return {"result": "take_profit", "exit_price": take_profit, "pnl_pct": pnl_pct, "close_idx": i}
         else:  # short
-            if candle["high"] >= stop_loss:
+            if high >= stop_loss:
                 pnl_pct = (entry_price - stop_loss) / entry_price * 100
-                return {"result": "stop_loss", "exit_price": stop_loss,
-                        "pnl_pct": pnl_pct, "close_idx": i}
-            if candle["low"] <= take_profit:
+                return {"result": "stop_loss", "exit_price": stop_loss, "pnl_pct": pnl_pct, "close_idx": i}
+            if low <= take_profit:
                 pnl_pct = (entry_price - take_profit) / entry_price * 100
-                return {"result": "take_profit", "exit_price": take_profit,
-                        "pnl_pct": pnl_pct, "close_idx": i}
+                return {"result": "take_profit", "exit_price": take_profit, "pnl_pct": pnl_pct, "close_idx": i}
 
-    # Закрываем по последней цене
-    last = candles[-1]["close"]
+    # Позиция не закрыта — закрываем по последней цене
+    last_price = candles[-1]["close"]
     if direction == "long":
-        pnl_pct = (last - entry_price) / entry_price * 100
+        pnl_pct = (last_price - entry_price) / entry_price * 100
     else:
-        pnl_pct = (entry_price - last) / entry_price * 100
-    return {"result": "manual", "exit_price": last, "pnl_pct": pnl_pct, "close_idx": len(candles) - 1}
+        pnl_pct = (entry_price - last_price) / entry_price * 100
+    return {"result": "expired", "exit_price": last_price, "pnl_pct": pnl_pct, "close_idx": len(candles) - 1}
 
 
 async def run_backtest(task_id: str, symbol: str, days: int, strategies: list):
-    """Запуск бэктеста (вызывается в фоне)"""
+    """Запуск бэктеста (вызывается в фоне через BackgroundTasks)"""
     _backtest_tasks[task_id] = {"status": "running", "progress": 0}
 
     try:
-        # Загружаем исторические данные для всех таймфреймов
-        candles_4h = await fetch_historical_ohlcv(symbol, "240", days)
-        candles_1d = await fetch_historical_ohlcv(symbol, "D", days)
-        candles_1h = await fetch_historical_ohlcv(symbol, "60", days)
-        candles_5m = await fetch_historical_ohlcv(symbol, "5", days)
+        logger.info(f"Бэктест {task_id}: {symbol} {days}д стратегии={strategies}")
 
-        if not candles_4h:
-            _backtest_tasks[task_id] = {"status": "error", "message": "Нет исторических данных"}
+        # Загружаем исторические данные параллельно
+        candles_4h, candles_1d, candles_1h, candles_5m = await asyncio.gather(
+            fetch_historical_ohlcv(symbol, "240", days + 60),  # +60 дней для прогрева
+            fetch_historical_ohlcv(symbol, "D", days + 60),
+            fetch_historical_ohlcv(symbol, "60", days + 30),
+            fetch_historical_ohlcv(symbol, "5", days + 7),
+        )
+
+        if len(candles_4h) < 50:
+            _backtest_tasks[task_id] = {
+                "status": "error",
+                "message": f"Недостаточно данных: {len(candles_4h)} баров 4H",
+            }
             return
 
-        trades = []
-        balance = 1000.0   # Начальный баланс для бэктеста
-        equity_curve = [{"date": datetime.utcnow().isoformat(), "balance": balance}]
+        trades: list = []
+        balance = BACKTEST_START_BALANCE
+        peak_balance = balance
+        max_drawdown_usdt = 0.0
+        equity_curve = [{"date": datetime.utcfromtimestamp(candles_4h[0]["timestamp"] / 1000).isoformat(), "balance": balance}]
 
-        warmup = 200   # Баров для прогрева индикаторов
+        # Прогрев — нужно минимум 200 баров для индикаторов
+        warmup = min(200, len(candles_4h) // 3)
 
-        for i in range(warmup, len(candles_4h)):
-            # Строим рыночный контекст для бара (без look-ahead)
-            window = candles_4h[:i + 1]
-            indicators = _calculate_indicators(window)
+        # Индексы для выравнивания таймфреймов
+        bars_4h_total = len(candles_4h)
+
+        for i in range(warmup, bars_4h_total):
+            bar_ts = candles_4h[i]["timestamp"]
+            bar_date = datetime.utcfromtimestamp(bar_ts / 1000)
+
+            # Только свечи до текущего момента (no look-ahead bias)
+            window_4h = candles_4h[:i + 1]
+            indicators_4h = _calculate_indicators(window_4h)
+
+            # Выравниваем другие таймфреймы по времени
+            window_1d = [c for c in candles_1d if c["timestamp"] <= bar_ts]
+            window_1h = [c for c in candles_1h if c["timestamp"] <= bar_ts][-200:]
+            window_5m = [c for c in candles_5m if c["timestamp"] <= bar_ts][-200:]
+
+            # Рассчитываем индикаторы только если достаточно баров
+            indicators_1d = _calculate_indicators(window_1d) if len(window_1d) >= 20 else {}
+            indicators_1h = _calculate_indicators(window_1h) if len(window_1h) >= 20 else {}
+            indicators_5m = _calculate_indicators(window_5m) if len(window_5m) >= 20 else {}
 
             market_data = {
                 symbol: {
-                    "ticker": {"price": candles_4h[i]["close"], "funding_rate": 0, "oi": 0},
-                    "ohlcv": {
-                        "240": window[-300:],
-                        "D": candles_1d[:i // 6 + 1] if candles_1d else [],
-                        "60": candles_1h[:i * 4 + 1] if candles_1h else [],
-                        "5": candles_5m[:i * 48 + 1] if candles_5m else [],
+                    "ticker": {
+                        "price": candles_4h[i]["close"],
+                        "funding_rate": 0,
+                        "oi": 0,
+                        "bid": candles_4h[i]["close"] * 0.9999,
+                        "ask": candles_4h[i]["close"] * 1.0001,
                     },
-                    "indicators": {"240": indicators},
+                    "ohlcv": {
+                        "240": window_4h[-300:],
+                        "D": window_1d[-200:],
+                        "60": window_1h,
+                        "5": window_5m,
+                    },
+                    "indicators": {
+                        "240": indicators_4h,
+                        "D": indicators_1d,
+                        "60": indicators_1h,
+                        "5": indicators_5m,
+                    },
                 }
             }
 
-            signals = scan_all(market_data)
+            all_signals = scan_all(market_data)
             # Фильтруем по выбранным стратегиям
             if strategies:
-                signals = [s for s in signals if s["strategy_name"] in strategies]
+                all_signals = [s for s in all_signals if s["strategy_name"] in strategies]
 
-            if not signals:
+            if not all_signals:
                 continue
 
-            signal = signals[0]
+            # Берём первый сигнал (дедупликация уже в scan_all)
+            signal = all_signals[0]
             entry = candles_4h[i]["close"]
+            if entry <= 0:
+                continue
 
-            # Простой SL/TP на основе ATR
-            atr = indicators.get("atr14", entry * 0.02)
+            atr = indicators_4h.get("atr14", entry * 0.02)
+            timeframe = signal.get("timeframe", "240")
+
+            # SL/TP по ATR из спецификации risk_manager
+            sl = calc_sl_by_atr(entry, atr, signal["direction"], timeframe)
+            # RR минимум 1:2 → TP на 3x ATR
+            multiplier_map = {"1": 1.0, "5": 1.0, "60": 1.5, "240": 1.5, "D": 2.0}
+            atr_mult = multiplier_map.get(timeframe, 1.5)
             if signal["direction"] == "long":
-                sl = entry - atr * 1.5
-                tp = entry + atr * 3.0
+                tp = entry + atr * atr_mult * 2.0   # RR 1:2
             else:
-                sl = entry + atr * 1.5
-                tp = entry - atr * 3.0
+                tp = entry - atr * atr_mult * 2.0
+
+            # Проверяем корректность SL/TP
+            if (signal["direction"] == "long" and (sl >= entry or tp <= entry)):
+                continue
+            if (signal["direction"] == "short" and (sl <= entry or tp >= entry)):
+                continue
 
             signal["entry_price"] = entry
             signal["stop_loss"] = sl
             signal["take_profit"] = tp
 
-            # Проверка risk_manager
-            portfolio = {"balance": balance, "open_trades": [t for t in trades if t.get("status") == "open"]}
+            # Учёт открытых позиций для risk_manager
+            open_sim_trades = [t for t in trades if t.get("sim_status") == "open"]
+            portfolio = {
+                "balance": balance,
+                "open_trades": [
+                    {
+                        "symbol": t["symbol"],
+                        "direction": t["direction"],
+                        "market_type": t.get("market_type", "futures"),
+                        "entry_price": t["entry"],
+                        "status": "open",
+                    }
+                    for t in open_sim_trades
+                ],
+                "recent_closed": [],
+            }
+
             risk = check_all_rules(signal, portfolio)
             if not risk["allowed"]:
                 continue
 
-            # Симуляция сделки
+            # Симулируем сделку на последующих барах
             trade_result = _simulate_trade(entry, sl, tp, signal["direction"], candles_4h, i + 1)
-            pnl = risk["size_usdt"] * trade_result["pnl_pct"] / 100
-            balance += pnl
 
-            trades.append({
+            # PnL с учётом плеча
+            leverage = risk.get("leverage", 1)
+            pnl_usdt = risk["size_usdt"] * trade_result["pnl_pct"] / 100 * leverage
+            balance += pnl_usdt
+
+            # Обновляем просадку
+            peak_balance = max(peak_balance, balance)
+            drawdown = (peak_balance - balance) / peak_balance * 100
+            max_drawdown_usdt = max(max_drawdown_usdt, drawdown)
+
+            close_ts = candles_4h[trade_result["close_idx"]]["timestamp"]
+
+            trade_record = {
                 "symbol": symbol,
                 "strategy": signal["strategy_name"],
                 "direction": signal["direction"],
-                "entry": entry,
-                "exit": trade_result["exit_price"],
-                "pnl_pct": round(trade_result["pnl_pct"], 2),
-                "pnl_usdt": round(pnl, 2),
+                "market_type": signal.get("market_type", "futures"),
+                "entry": round(entry, 6),
+                "exit": round(trade_result["exit_price"], 6),
+                "stop_loss": round(sl, 6),
+                "take_profit": round(tp, 6),
+                "leverage": leverage,
+                "pnl_pct": round(trade_result["pnl_pct"] * leverage, 2),
+                "pnl_usdt": round(pnl_usdt, 2),
                 "result": trade_result["result"],
-                "open_date": datetime.utcfromtimestamp(candles_4h[i]["timestamp"] / 1000).isoformat(),
-                "close_date": datetime.utcfromtimestamp(candles_4h[trade_result["close_idx"]]["timestamp"] / 1000).isoformat(),
+                "open_date": bar_date.isoformat(),
+                "close_date": datetime.utcfromtimestamp(close_ts / 1000).isoformat(),
                 "status": "closed",
-            })
+                "sim_status": "closed",   # Для portfolio tracking внутри бэктеста
+            }
+            trades.append(trade_record)
+
             equity_curve.append({
-                "date": datetime.utcfromtimestamp(candles_4h[i]["timestamp"] / 1000).isoformat(),
+                "date": bar_date.isoformat(),
                 "balance": round(balance, 2),
             })
 
-            _backtest_tasks[task_id]["progress"] = int(i / len(candles_4h) * 100)
+            # Прогресс
+            _backtest_tasks[task_id]["progress"] = int(i / bars_4h_total * 100)
 
-        # Итоговая статистика
+        # ─── Итоговая статистика ────────────────────────────────────
         total = len(trades)
         wins = sum(1 for t in trades if t["pnl_usdt"] > 0)
-        win_rate = wins / total * 100 if total else 0
+        win_rate = wins / total * 100 if total else 0.0
         total_gain = sum(t["pnl_usdt"] for t in trades if t["pnl_usdt"] > 0)
         total_loss = abs(sum(t["pnl_usdt"] for t in trades if t["pnl_usdt"] < 0))
-        pf = total_gain / total_loss if total_loss > 0 else 0
+        pf = round(total_gain / total_loss, 2) if total_loss > 0 else 0.0
+
+        avg_win = total_gain / wins if wins else 0.0
+        avg_loss = total_loss / (total - wins) if (total - wins) > 0 else 0.0
 
         _backtest_tasks[task_id] = {
             "status": "completed",
             "progress": 100,
+            "symbol": symbol,
+            "days": days,
             "stats": {
                 "total_trades": total,
                 "win_rate": round(win_rate, 2),
-                "profit_factor": round(pf, 2),
-                "total_pnl": round(balance - 1000, 2),
-                "total_pnl_pct": round((balance - 1000) / 10, 2),
-                "max_drawdown": round(min((e["balance"] - 1000 for e in equity_curve), default=0), 2),
+                "profit_factor": pf,
+                "total_pnl": round(balance - BACKTEST_START_BALANCE, 2),
+                "total_pnl_pct": round((balance - BACKTEST_START_BALANCE) / BACKTEST_START_BALANCE * 100, 2),
+                "max_drawdown": round(max_drawdown_usdt, 2),
+                "avg_win": round(avg_win, 2),
+                "avg_loss": round(avg_loss, 2),
+                "final_balance": round(balance, 2),
             },
-            "trades": trades[-100:],   # Последние 100 сделок
+            "trades": trades[-100:],
             "equity_curve": equity_curve,
         }
-        logger.info(f"Бэктест {task_id} завершён: {total} сделок, WR={win_rate:.1f}%")
+        logger.info(
+            f"Бэктест {task_id} завершён: {total} сделок, "
+            f"WR={win_rate:.1f}%, PF={pf:.2f}, PnL={balance - BACKTEST_START_BALANCE:+.2f}$"
+        )
 
     except Exception as e:
-        logger.error(f"Ошибка бэктеста {task_id}: {e}")
+        logger.error(f"Ошибка бэктеста {task_id}: {e}", exc_info=True)
         _backtest_tasks[task_id] = {"status": "error", "message": str(e)}
 
 
 def get_task_status(task_id: str) -> Optional[dict]:
-    """Статус задачи бэктеста"""
+    """Статус задачи по task_id"""
     return _backtest_tasks.get(task_id)
 
 
 def get_all_results() -> list:
-    """Все завершённые результаты"""
+    """Все завершённые результаты бэктестов"""
     return [
         {"task_id": tid, **data}
         for tid, data in _backtest_tasks.items()
